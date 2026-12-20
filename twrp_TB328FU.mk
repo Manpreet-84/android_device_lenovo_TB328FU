@@ -1,0 +1,9 @@
+$(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/base.mk)
+$(call inherit-product, vendor/twrp/config/common.mk)
+$(call inherit-product, device/lenovo/TB328FU/device.mk)
+PRODUCT_DEVICE := TB328FU
+PRODUCT_NAME := twrp_TB328FU
+PRODUCT_BRAND := Lenovo
+PRODUCT_MODEL := TB328FU
+PRODUCT_MANUFACTURER := Lenovo

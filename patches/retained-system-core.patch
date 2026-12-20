@@ -1,0 +1,320 @@
+diff --git a/init/builtins.cpp b/init/builtins.cpp
+index 831c845..0b15ab0 100644
+--- a/init/builtins.cpp
++++ b/init/builtins.cpp
+@@ -1,3 +1,6 @@
++#include <cstdlib>
++#include <sys/klog.h>
++#include "tb328fu_visible.h"
+ /*
+  * Copyright (C) 2008 The Android Open Source Project
+  *
+@@ -918,8 +921,62 @@ static Result<void> do_verity_update_state(const BuiltinArguments& args) {
+     return {};
+ }
+ 
++// Read a snapshot without consuming the kernel log or changing log visibility.
++static unsigned TB328FUMusbLogStage() {
++    const int size = klogctl(KLOG_SIZE_BUFFER, nullptr, 0);
++    if (size <= 0 || size > 4 * 1024 * 1024) return 0xc701;
++    std::string buffer(size, '\0');
++    const int received = klogctl(KLOG_READ_ALL, buffer.data(), size);
++    if (received <= 0) return 0xc701;
++    buffer.resize(received);
++
++    // Use the newest matching diagnostic from the exact platform device.
++    constexpr char phy_error[] = "Error getting usb-phy ";
++    for (size_t end = buffer.size(); end > 0;) {
++        const size_t previous = buffer.rfind('\n', end - 1);
++        const size_t begin = previous == std::string::npos ? 0 : previous + 1;
++        const auto line = buffer.substr(begin, end - begin);
++        if (line.find("musb-sprd 5fff0000.usb:") != std::string::npos) {
++            const auto phy = line.find(phy_error);
++            if (phy != std::string::npos) {
++                const char* number = line.c_str() + phy + sizeof(phy_error) - 1;
++                char* number_end;
++                const long error = strtol(number, &number_end, 10);
++                return number_end != number && error < 0 && error >= -0x7ff
++                        ? 0xc800 | static_cast<unsigned>(-error) : 0xc702;
++            }
++            if (line.find("no core clk specified") != std::string::npos ||
++                line.find("clk_prepare_enable(glue->clk) failed") != std::string::npos) {
++                return 0xc703;
++            }
++            if (line.find("failed to find vbus extcon device") != std::string::npos ||
++                line.find("failed to register extcon USB") != std::string::npos) {
++                return 0xc704;
++            }
++            if (line.find("Error registering musb dev:") != std::string::npos) return 0xc705;
++        }
++        if (previous == std::string::npos) break;
++        end = previous;
++    }
++
++    // An absent matching message does not imply the probe ran successfully.
++    unsigned stage = 0xc600;
++    if (access("/sys/bus/platform/devices/5fff0000.usb/driver", F_OK) == 0) stage |= 1;
++    if (access("/sys/bus/platform/devices/soc:aon:hsphy@323b0000/driver", F_OK) == 0) stage |= 2;
++    if (access("/sys/bus/platform/devices/32100000.spi:pmic@0:typec@380/driver", F_OK) == 0) stage |= 4;
++    if (access("/sys/bus/i2c/devices/2-006b/driver", F_OK) == 0) stage |= 8;
++    return stage;
++}
++
+ static Result<void> do_write(const BuiltinArguments& args) {
+-    if (auto result = WriteFile(args[1], args[2]); !result.ok()) {
++    // Keep diagnostics on the same write path used by recovery.
++    const bool usb_bind = args[1] == "/config/usb_gadget/g1/UDC" &&
++                          !args[2].empty() && args[2] != "none";
++    auto result = WriteFile(args[1], args[2]);
++    if (usb_bind) {
++        TB328FUStage(result.ok() ? 0xce00 : TB328FUMusbLogStage());
++    }
++    if (!result.ok()) {
+         return ErrorIgnoreEnoent()
+                << "Unable to write to file '" << args[1] << "': " << result.error();
+     }
+diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
+index 5f67ecb..2d1445d 100644
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -1,3 +1,4 @@
++#include "tb328fu_visible.h"
+ /*
+  * Copyright (C) 2018 The Android Open Source Project
+  *
+@@ -103,6 +104,8 @@ void FreeRamdisk(DIR* dir, dev_t dev) {
+ }
+ 
+ bool ForceNormalBoot(const std::string& cmdline, const std::string& bootconfig) {
++    // Standalone TB328FU recovery-in-boot must not switch to Android normal boot.
++    if (cmdline.find("tb328fu.twrp=1") != std::string::npos) return false;
+     bool twrp_fastboot = cmdline.find("twrpfastboot=1") == std::string::npos;
+     bool normal_boot = bootconfig.find("androidboot.force_normal_boot = \"1\"") != std::string::npos ||
+            cmdline.find("androidboot.force_normal_boot=1") != std::string::npos;
+@@ -183,6 +186,7 @@ bool LoadKernelModules(bool recovery, bool want_console, int& modules_loaded) {
+ }
+ 
+ int FirstStageMain(int argc, char** argv) {
++    TB328FUStage(0xc010);
+     if (REBOOT_BOOTLOADER_ON_PANIC) {
+         InstallRebootSignalHandlers();
+     }
+@@ -196,6 +200,7 @@ int FirstStageMain(int argc, char** argv) {
+     // Clear the umask.
+     umask(0);
+ 
++    TB328FUStage(0xc020);
+     CHECKCALL(clearenv());
+     CHECKCALL(setenv("PATH", _PATH_DEFPATH, 1));
+     // Get the basic filesystem setup we need put together in the initramdisk
+@@ -218,8 +223,11 @@ int FirstStageMain(int argc, char** argv) {
+     android::base::ReadFileToString("/proc/bootconfig", &bootconfig);
+     gid_t groups[] = {AID_READPROC};
+     CHECKCALL(setgroups(arraysize(groups), groups));
++    TB328FUStage(0xc030);
+     CHECKCALL(mount("sysfs", "/sys", "sysfs", 0, NULL));
++    TB328FUStage(0xc040);
+     CHECKCALL(mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0, NULL));
++    TB328FUStage(0xc050);
+ 
+     CHECKCALL(mknod("/dev/kmsg", S_IFCHR | 0600, makedev(1, 11)));
+ 
+@@ -258,6 +266,7 @@ int FirstStageMain(int argc, char** argv) {
+                     "mode=0755,uid=0,gid=0"))
+ #undef CHECKCALL
+ 
++    TB328FUStage(0xc060);
+     SetStdioToDevNull(argv);
+     // Now that tmpfs is mounted on /dev and we have /dev/kmsg, we can actually
+     // talk to the outside world...
+@@ -270,6 +279,7 @@ int FirstStageMain(int argc, char** argv) {
+         LOG(FATAL) << "Init encountered errors starting first stage, aborting";
+     }
+ 
++    TB328FUStage(0xc070);
+     LOG(INFO) << "init first stage started!";
+ 
+     auto old_root_dir = std::unique_ptr<DIR, decltype(&closedir)>{opendir("/"), closedir};
+@@ -287,6 +297,7 @@ int FirstStageMain(int argc, char** argv) {
+ 
+     boot_clock::time_point module_start_time = boot_clock::now();
+     int module_count = 0;
++    TB328FUStage(0xc100);
+     if (!LoadKernelModules(IsRecoveryMode() && !ForceNormalBoot(cmdline, bootconfig), want_console,
+                            module_count)) {
+         if (want_console != FirstStageConsoleParam::DISABLED) {
+@@ -295,6 +306,7 @@ int FirstStageMain(int argc, char** argv) {
+             LOG(FATAL) << "Failed to load kernel modules";
+         }
+     }
++    TB328FUStage(0xc101);
+     if (module_count > 0) {
+         auto module_elapse_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 boot_clock::now() - module_start_time);
+@@ -359,10 +371,12 @@ int FirstStageMain(int argc, char** argv) {
+         SwitchRoot("/first_stage_ramdisk");
+     }
+ 
++    TB328FUStage(0xc200);
+     if (!DoFirstStageMount(!created_devices)) {
+         LOG(FATAL) << "Failed to mount required partitions early ...";
+     }
+ 
++    TB328FUStage(0xc201);
+     struct stat new_root_info;
+     if (stat("/", &new_root_info) != 0) {
+         PLOG(ERROR) << "Could not stat(\"/\"), not freeing ramdisk";
+@@ -384,7 +398,9 @@ int FirstStageMain(int argc, char** argv) {
+     dup2(fd, STDOUT_FILENO);
+     dup2(fd, STDERR_FILENO);
+     close(fd);
++    TB328FUStage(0xc300);
+     execv(path, const_cast<char**>(args));
++    TB328FUStage(0xc3ff);
+ 
+     // execv() only returns if an error happened, in which case we
+     // panic and never fall through this conditional.
+diff --git a/init/init.cpp b/init/init.cpp
+index 942feb9..8997b80 100644
+--- a/init/init.cpp
++++ b/init/init.cpp
+@@ -1,3 +1,4 @@
++#include "tb328fu_visible.h"
+ /*
+  * Copyright (C) 2008 The Android Open Source Project
+  *
+@@ -740,6 +741,7 @@ void SendLoadPersistentPropertiesMessage() {
+ }
+ 
+ int SecondStageMain(int argc, char** argv) {
++    TB328FUStage(0xca00);
+     if (REBOOT_BOOTLOADER_ON_PANIC) {
+         InstallRebootSignalHandlers();
+     }
+@@ -748,8 +750,10 @@ int SecondStageMain(int argc, char** argv) {
+ 
+     trigger_shutdown = [](const std::string& command) { shutdown_state.TriggerShutdown(command); };
+ 
++    TB328FUStage(0xca10);
+     SetStdioToDevNull(argv);
+     InitKernelLogging(argv);
++    TB328FUStage(0xca11);
+     LOG(INFO) << "init second stage started!";
+ 
+     // Update $PATH in the case the second stage init is newer than first stage init, where it is
+@@ -798,7 +802,9 @@ int SecondStageMain(int argc, char** argv) {
+         UmountDebugRamdisk();
+     }
+ 
++    TB328FUStage(0xca20);
+     PropertyInit();
++    TB328FUStage(0xca21);
+ 
+     // Umount second stage resources after property service has read the .prop files.
+     UmountSecondStageRes();
+@@ -809,12 +815,15 @@ int SecondStageMain(int argc, char** argv) {
+     }
+ 
+     // Mount extra filesystems required during second stage init
++    TB328FUStage(0xca30);
+     MountExtraFilesystems();
+ 
+     // Now set up SELinux for second stage.
++    TB328FUStage(0xca40);
+     SelinuxSetupKernelLogging();
+     SelabelInitialize();
+     SelinuxRestoreContext();
++    TB328FUStage(0xca41);
+ 
+     Epoll epoll;
+     if (auto result = epoll.Open(); !result.ok()) {
+@@ -823,7 +832,9 @@ int SecondStageMain(int argc, char** argv) {
+ 
+     InstallSignalFdHandler(&epoll);
+     InstallInitNotifier(&epoll);
++    TB328FUStage(0xca50);
+     StartPropertyService(&property_fd);
++    TB328FUStage(0xca51);
+ 
+     // Make the time that init stages started available for bootstat to log.
+     RecordStageBoottimes(start_time);
+@@ -843,6 +854,7 @@ int SecondStageMain(int argc, char** argv) {
+     const BuiltinFunctionMap& function_map = GetBuiltinFunctionMap();
+     Action::set_function_map(&function_map);
+ 
++    TB328FUStage(0xca60);
+     if (!SetupMountNamespaces()) {
+         PLOG(FATAL) << "SetupMountNamespaces failed";
+     }
+@@ -852,7 +864,9 @@ int SecondStageMain(int argc, char** argv) {
+     ActionManager& am = ActionManager::GetInstance();
+     ServiceList& sm = ServiceList::GetInstance();
+ 
++    TB328FUStage(0xca70);
+     LoadBootScripts(am, sm);
++    TB328FUStage(0xca71);
+ 
+     // Turning this on and letting the INFO logging be discarded adds 0.2s to
+     // Nexus 9 boot time, so it's disabled by default.
+@@ -900,6 +914,7 @@ int SecondStageMain(int argc, char** argv) {
+ 
+     // Restore prio before main loop
+     setpriority(PRIO_PROCESS, 0, 0);
++    TB328FUStage(0xca80);
+     while (true) {
+         // By default, sleep until something happens.
+         auto epoll_timeout = std::optional<std::chrono::milliseconds>{};
+diff --git a/init/main.cpp b/init/main.cpp
+index 23f5530..6142006 100644
+--- a/init/main.cpp
++++ b/init/main.cpp
+@@ -1,3 +1,4 @@
++#include "tb328fu_visible.h"
+ /*
+  * Copyright (C) 2018 The Android Open Source Project
+  *
+@@ -49,6 +50,7 @@ AsanReportCallback(const char* str) {
+ using namespace android::init;
+ 
+ int main(int argc, char** argv) {
++    if (argc==1) TB328FUStage(0xc000);
+ #if __has_feature(address_sanitizer)
+     __asan_set_error_report_callback(AsanReportCallback);
+ #endif
+@@ -67,10 +69,12 @@ int main(int argc, char** argv) {
+         }
+ 
+         if (!strcmp(argv[1], "selinux_setup")) {
++            TB328FUStage(0xc800);
+             return SetupSelinux(argv);
+         }
+ 
+         if (!strcmp(argv[1], "second_stage")) {
++            TB328FUStage(0xc900);
+             return SecondStageMain(argc, argv);
+         }
+     }
+diff --git a/libmodprobe/libmodprobe.cpp b/libmodprobe/libmodprobe.cpp
+index 1a9d364..c55c0ce 100644
+--- a/libmodprobe/libmodprobe.cpp
++++ b/libmodprobe/libmodprobe.cpp
+@@ -1,3 +1,4 @@
++#include "../init/tb328fu_visible.h"
+ /*
+  * Copyright (C) 2018 The Android Open Source Project
+  *
+@@ -439,8 +440,13 @@ bool Modprobe::IsBlocklisted(const std::string& module_name) {
+ 
+ bool Modprobe::LoadListedModules(bool strict) {
+     auto ret = true;
++    unsigned tb_index=0;
+     for (const auto& module : module_load_) {
+-        if (!LoadWithAliases(module, true)) {
++        unsigned tb_code=0xc400+(++tb_index<<4);
++        TB328FUStage(tb_code);
++        bool tb_loaded=LoadWithAliases(module, true);
++        TB328FUStage(tb_code|1);
++        if (!tb_loaded) {
+             if (IsBlocklisted(module)) continue;
+             ret = false;
+             if (strict) break;

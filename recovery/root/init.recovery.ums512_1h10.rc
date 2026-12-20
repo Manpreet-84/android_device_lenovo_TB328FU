@@ -1,0 +1,3 @@
+# TB328FU recovery hardware is initialized by the matching signed kernel modules.
+# USB is configured by init.recovery.usb.rc. Do not import the stock factory
+# recovery common script: it creates a competing USB gadget and factory services.

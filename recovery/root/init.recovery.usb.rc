@@ -1,0 +1,18 @@
+# Use TWRP's core configfs/FunctionFS lifecycle; do not mount it twice.
+on early-init
+    setprop sys.usb.controller musb-hdrc.0.auto
+    setprop service.adb.root 1
+
+# Core init.rc sets configfs=0 during early-init; select configfs afterwards.
+on init
+    setprop sys.usb.configfs 1
+
+# Core's earlier fs action creates g1 and mounts FunctionFS before this action.
+on fs
+    write /config/usb_gadget/g1/idVendor 0x18d1
+    write /config/usb_gadget/g1/idProduct 0xd001
+    write /config/usb_gadget/g1/strings/0x409/manufacturer Lenovo
+    write /config/usb_gadget/g1/strings/0x409/product TB328FU-TWRP
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration adb
+    write /config/usb_gadget/g1/configs/b.1/MaxPower 500
+    setprop sys.usb.config adb

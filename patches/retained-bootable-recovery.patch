@@ -1,0 +1,213 @@
+diff --git a/Android.mk b/Android.mk
+index 383adca..89e6c0d 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -459,6 +459,9 @@ endif
+ ifeq ($(TW_ENABLE_BLKDISCARD), true)
+     LOCAL_CFLAGS += -DTW_ENABLE_BLKDISCARD
+ endif
++ifeq ($(TW_TB328FU_EXPLICIT_PARTITIONS), true)
++    LOCAL_CFLAGS += -DTW_TB328FU_EXPLICIT_PARTITIONS
++endif
+ ifeq ($(TW_SKIP_ADDITIONAL_FSTAB), true)
+     LOCAL_CFLAGS += -DTW_SKIP_ADDITIONAL_FSTAB
+ endif
+diff --git a/data.cpp b/data.cpp
+index 0078524..a883377 100644
+--- a/data.cpp
++++ b/data.cpp
+@@ -753,7 +753,7 @@ void DataManager::SetDefaultValues()
+ 	mPersist.SetValue(TW_DISABLE_FREE_SPACE_VAR, "0");
+ 	mPersist.SetValue(TW_FORCE_DIGEST_CHECK_VAR, "0");
+ 	mPersist.SetValue(TW_USE_COMPRESSION_VAR, "0");
+-	mPersist.SetValue(TW_TIME_ZONE_VAR, "CST6CDT,M3.2.0,M11.1.0");
++	mPersist.SetValue(TW_TIME_ZONE_VAR, "GMT0BST,M3.5.0/1,M10.5.0/2");
+ 	mPersist.SetValue(TW_GUI_SORT_ORDER, "1");
+ 	mPersist.SetValue(TW_RM_RF_VAR, "0");
+ 	mPersist.SetValue(TW_SKIP_DIGEST_CHECK_VAR, "0");
+@@ -762,7 +762,7 @@ void DataManager::SetDefaultValues()
+ 	mPersist.SetValue(TW_SDEXT_SIZE, "0");
+ 	mPersist.SetValue(TW_SWAP_SIZE, "0");
+ 	mPersist.SetValue(TW_SDPART_FILE_SYSTEM, "ext3");
+-	mPersist.SetValue(TW_TIME_ZONE_GUISEL, "CST6;CDT,M3.2.0,M11.1.0");
++	mPersist.SetValue(TW_TIME_ZONE_GUISEL, "GMT0;BST,M3.5.0/1,M10.5.0/2");
+ 	mPersist.SetValue(TW_TIME_ZONE_GUIOFFSET, "0");
+ 	mPersist.SetValue(TW_TIME_ZONE_GUIDST, "1");
+ 	mPersist.SetValue(TW_AUTO_REFLASHTWRP_VAR, "0");
+diff --git a/etc/init.rc b/etc/init.rc
+index 5c13ef7..a409f51 100644
+--- a/etc/init.rc
++++ b/etc/init.rc
+@@ -199,6 +199,7 @@ on property:sys.usb.config=sideload && property:sys.usb.ffs.ready=1 && property:
+     setprop sys.usb.state ${sys.usb.config}
+ 
+ on property:sys.usb.config=adb && property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1
++    wait /sys/class/udc/${sys.usb.controller} 5
+     write /config/usb_gadget/g1/idProduct 0xD001
+     write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+     symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index 874cdd9..5f36e33 100755
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -259,7 +259,9 @@ void InputHandler::processHoldAndRepeat()
+ void InputHandler::doTouchStart()
+ {
+ 	LOGEVENT("TOUCH_START: %d,%d\n", x, y);
+-	if (PageManager::NotifyTouch(TOUCH_START, x, y) > 0)
++	const int handled = PageManager::NotifyTouch(TOUCH_START, x, y);
++	LOGINFO("TB328FU: touch start %d,%d result=%d\n", x, y, handled);
++	if (handled > 0)
+ 		state = AS_NO_ACTION;
+ 	else
+ 		state = AS_IN_ACTION_AREA;
+@@ -275,6 +277,8 @@ void InputHandler::process_EV_ABS(input_event& ev)
+ 	if (ev.code == 0)
+ 	{
+ #ifndef TW_USE_KEY_CODE_TOUCH_SYNC
++		LOGINFO("TB328FU: touch release %d,%d dispatch=%d\n", x, y,
++		        state == AS_IN_ACTION_AREA);
+ 		if (state == AS_IN_ACTION_AREA)
+ 		{
+ 			LOGEVENT("TOUCH_RELEASE: %d,%d\n", x, y);
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index e497df6..4183bf4 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -558,7 +558,10 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+                 // We're in a touch release, although some devices will still send positions as well
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                touchReleaseOnNextSynReport = 1;
++                // Keep an explicit tracking-ID release through trailing zero fields.
++                if (touchReleaseOnNextSynReport != 2) {
++                    touchReleaseOnNextSynReport = 1;
++                }
+ #endif
+             }
+ #ifdef _EVENT_LOGGING
+@@ -572,7 +575,10 @@ static int vk_modify(struct ev *e, struct input_event *ev)
+                 // We're in a touch release, although some devices will still send positions as well
+                 e->mt_p.x = 0;
+                 e->mt_p.y = 0;
+-                touchReleaseOnNextSynReport = 1;
++                // Keep an explicit tracking-ID release through trailing zero fields.
++                if (touchReleaseOnNextSynReport != 2) {
++                    touchReleaseOnNextSynReport = 1;
++                }
+             }
+ #ifdef _EVENT_LOGGING
+             printf("EV: %s => EV_ABS  ABS_MT_PRESSURE  %d\n", e->deviceName, ev->value);
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 99ebd28..794056e 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -254,8 +254,20 @@ static int atomic_populate_plane(int plane, drmModeAtomicReqPtr atomic_req) {
+   if (number_of_lms == 4)
+     zpos = plane >> 1;
+ 
+-  atomic_add_prop_to_plane(plane_res, atomic_req,
+-                           plane_res[plane].plane->plane_id, "zpos", zpos);
++  // Some drivers hard-wire stacking order; atomic rejects even a no-op write.
++  const auto& properties = plane_res[plane];
++  for (uint32_t i = 0; properties.props && properties.props_info &&
++       i < properties.props->count_props; ++i) {
++    const auto* prop = properties.props_info[i];
++    if (!prop || strcmp(prop->name, "zpos") != 0) continue;
++    if (prop->flags & DRM_MODE_PROP_IMMUTABLE) {
++      printf("minui: preserving immutable plane zpos\n");
++    } else if (drmModeAtomicAddProperty(atomic_req, properties.plane->plane_id,
++                                        prop->prop_id, zpos) < 0) {
++      return -EINVAL;
++    }
++    break;
++  }
+ 
+   if (atomic_add_prop_to_plane(plane_res, atomic_req,
+                                plane_res[plane].plane->plane_id, "FB_ID",
+@@ -771,7 +783,15 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+ 
+   printf("width: %d, height: %d\n", width, height);
+ 
++  const bool lenovo_dsi = main_monitor_connector->connector_type == DRM_MODE_CONNECTOR_DSI &&
++                          width == 1200 && height == 1920;
++  uint32_t crtc_mask = 0;
++  for (int i = 0; i < res->count_crtcs && i < 32; ++i) {
++    if (res->crtcs[i] == main_monitor_crtc->crtc_id) crtc_mask = 1U << i;
++  }
+   drmModeFreeResources(res);
++  res = nullptr;
++  if (lenovo_dsi) number_of_lms = 1;
+ 
+   drm_surfaces[0] = drm_create_surface(width, height);
+   drm_surfaces[1] = drm_create_surface(width, height);
+@@ -853,7 +873,7 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+       /* Get preferred mode information and extract the
+        * number of layer mixers needed from the topology name.
+        */
+-      if (!strcmp(conn_res.props_info[j]->name, "mode_properties")) {
++      if (!lenovo_dsi && !strcmp(conn_res.props_info[j]->name, "mode_properties")) {
+         number_of_lms = get_topology_lm_number(drm_fd, conn_res.props->prop_values[j]);
+         printf("number of lms in topology %d\n", number_of_lms);
+       }
+@@ -862,9 +882,29 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+ 
+   /* Set plane resources */
+   for(uint32_t i = 0; i < number_of_lms; ++i) {
+-    plane_res[i].plane = drmModeGetPlane(drm_fd, plane_options->planes[i]);
+-    if (!plane_res[i].plane)
+-      return NULL;
++    if (lenovo_dsi) {
++      // This board's RGBX recovery surfaces use DRM_FORMAT_XBGR8888.
++      for (uint32_t j = 0; j < plane_options->count_planes; ++j) {
++        auto* candidate = drmModeGetPlane(drm_fd, plane_options->planes[j]);
++        if (!candidate) continue;
++        bool supported = false;
++        for (uint32_t k = 0; k < candidate->count_formats; ++k) {
++          if (candidate->formats[k] == DRM_FORMAT_XBGR8888) supported = true;
++        }
++        if (supported && (candidate->possible_crtcs & crtc_mask)) {
++          plane_res[i].plane = candidate;
++          printf("TB328FU: using one DSI plane %u\n", candidate->plane_id);
++          break;
++        }
++        drmModeFreePlane(candidate);
++      }
++    } else {
++      plane_res[i].plane = drmModeGetPlane(drm_fd, plane_options->planes[i]);
++    }
++    if (!plane_res[i].plane) {
++      drmModeFreePlaneResources(plane_options);
++      return nullptr;
++    }
+   }
+ 
+   for (uint32_t i = 0; i < number_of_lms; ++i) {
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 2766b4c..bc77670 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -545,8 +545,10 @@ void TWPartitionManager::Setup_Fstab_Partitions(bool Display_Error) {
+ 	#endif
+ 
+ 		Update_System_Details();
++#ifndef TW_TB328FU_EXPLICIT_PARTITIONS
+ 		if (Get_Super_Status())
+ 			Setup_Super_Partition();
++#endif
+ 		UnMount_Main_Partitions();
+ 	#ifdef AB_OTA_UPDATER
+ 		DataManager::SetValue("tw_active_slot", Get_Active_Slot_Display());
+diff --git a/prebuilt/Android.mk b/prebuilt/Android.mk
+index 3197ec1..959cd8b 100755
+--- a/prebuilt/Android.mk
++++ b/prebuilt/Android.mk
+@@ -414,6 +414,8 @@ endif
+ 
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := relink_libraries
++# Recopy minui when its content changes without changing its ABI.
++LOCAL_ADDITIONAL_DEPENDENCIES += $(TARGET_OUT_SHARED_LIBRARIES)/libminuitwrp.so
+ LOCAL_MODULE_TAGS := optional
+ LOCAL_MODULE_CLASS := EXECUTABLES
+ LOCAL_MODULE_PATH := $(TARGET_RECOVERY_ROOT_OUT)/

@@ -1,0 +1,10 @@
+# mountpoint fstype block-device [alternate] flags
+# First port build: no automatic userdata, super, metadata or misc writes.
+/boot emmc /dev/block/mmcblk0p42 flags=display="Boot A";backup=1;flashimg=1;canbewiped=0
+/boot_b emmc /dev/block/mmcblk0p43 flags=display="Boot B (Ubuntu Touch)";backup=1;flashimg=0;canbewiped=0
+/vendor_boot_a emmc /dev/block/mmcblk0p44 flags=display="Vendor boot A";backup=1;flashimg=0;canbewiped=0
+/vendor_boot_b emmc /dev/block/mmcblk0p45 flags=display="Vendor boot B";backup=1;flashimg=0;canbewiped=0
+/dtbo_a emmc /dev/block/mmcblk0p50 flags=display="DTBO A";backup=1;flashimg=0;canbewiped=0
+/dtbo_b emmc /dev/block/mmcblk0p51 flags=display="DTBO B";backup=1;flashimg=0;canbewiped=0
+/utdata ext4 /dev/block/mmcblk0p84 flags=display="Ubuntu Touch data";backup=1;canbewiped=0;wipeingui=0;wipeduringfactoryreset=0;fsflags=ro,noload
+/external_sd auto /dev/block/mmcblk1p1 /dev/block/mmcblk1 flags=display="MicroSD";storage;settingsstorage;removable;canbewiped=0;wipeingui=0;wipeduringfactoryreset=0
